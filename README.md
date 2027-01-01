@@ -58,6 +58,7 @@ no-op-until-started guard apply.
 Telemetry.start(appID: id)            // records Telemetry.installDate on first run;
                                       // app.launched now carries {daysSinceInstall}
 Telemetry.start(appID: id, testMode: true)   // force TelemetryDeck test mode
+Telemetry.start(appID: id, namespace: "com.example")   // another TelemetryDeck organization
 Telemetry.installDate                 // Date — one anchor for every app
 
 // Buckets (TelemetryBuckets)
@@ -262,9 +263,31 @@ the dashboard needs a note (or keep the app's old helper for that one call).
 
 ## Development
 
-`swift test` (Swift Testing; needs Xcode 16+ / Swift 6 toolchain).
+`swift test` (Swift Testing; needs Xcode 26+ / Swift 6.2, as TelemetryDeck 3 does).
 
 ## Changelog
+
+### 3.0.0
+
+TelemetryDeck SDK 2 → 3. No call site has to change: move to `from: "3.0.0"`.
+A major version so that apps on `from: "2.x"` stay on SDK 2 until they choose to.
+
+- `start` has a `namespace:` parameter, which the SDK now requires. Its default,
+  `Telemetry.defaultNamespace`, is the family's own. Signals go to the new
+  address `nom.telemetrydeck.com/v3/<namespace>/`.
+- SDK 3 is `async`, and ignores a user that is set before it has started. Calls
+  are therefore passed on one at a time and in order, and `identify` right after
+  `start` still covers the launch signals. Otherwise every signed-in user would
+  have been counted twice, once as a device.
+- Opting out now also drops signals that were waiting to be sent.
+- Signal names, parameters and user ids stay the same, and the SDK converts its
+  own session history. Signals that SDK 2 had not sent when the app was updated
+  are lost.
+- The SDK no longer sends its automatic parameters under their old short names
+  (`appVersion`, `systemVersion`, `modelName`, `region`, …), only under the long
+  ones it already sent too (`TelemetryDeck.AppInfo.version`, …). Charts on a
+  short name stop at the update. Calendar and retention values are now numbers.
+- Apps need Xcode 26 or later to build.
 
 ### 2.1.1 (2026-10-27)
 

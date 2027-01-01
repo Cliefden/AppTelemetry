@@ -24,7 +24,7 @@ let package = Package(
         .library(name: "AppTelemetry", targets: ["AppTelemetry"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/TelemetryDeck/SwiftSDK", from: "2.14.1"),
+        .package(url: "https://github.com/TelemetryDeck/SwiftSDK", from: "3.0.2"),
     ],
     targets: [
         .target(

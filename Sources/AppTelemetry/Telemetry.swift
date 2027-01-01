@@ -34,11 +34,40 @@ public enum Telemetry {
         /// Explicit TelemetryDeck test-mode override resolved by `start`
         /// (`nil` = the SDK default, i.e. test mode in DEBUG builds only).
         var testMode: Bool?
-        /// The live SDK configuration once initialized. Opting out flips its
-        /// `analyticsDisabled`, which the SDK checks on every send — including
-        /// its own automatic session signals, which bypass `signal(_:_:)`.
-        var config: TelemetryDeck.Config?
+        /// The TelemetryDeck namespace passed to `start`.
+        var namespace = Telemetry.defaultNamespace
+        /// The user bound by `identify`, read when the SDK starts so that its
+        /// very first signals already belong to that user.
+        var userID: String?
     }
+
+    /// The family's TelemetryDeck namespace (dashboard → Set Up App). Not a
+    /// secret: like the app ID it ships in the binary and only routes signals.
+    public static let defaultNamespace = "com.cliefden"
+
+    /// SDK calls are `async` since TelemetryDeck 3, while these entry points are
+    /// not. They run here one at a time, in the order they were made: the SDK
+    /// ignores a user set before it has started, and events sent from separate
+    /// tasks could overtake each other.
+    private static let sdkCalls = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+
+    private static func onSDK(_ call: @escaping @Sendable () async -> Void) {
+        sdkCalls.withLock { last in
+            let previous = last
+            last = Task {
+                await previous?.value
+                await call()
+            }
+        }
+    }
+
+    /// Test hook: replaces the SDK's cache, network and storage.
+    struct SDKParts: Sendable {
+        var cache: any EventCaching
+        var transmitter: any EventTransmitting
+        var storage: any ProcessorStorage
+    }
+    static let sdkParts = OSAllocatedUnfairLock<SDKParts?>(initialState: nil)
 
     /// Test hook: when set, receives every `signal(_:_:)` call (before the
     /// enabled guard), so tests can assert on names/parameters without the SDK.
@@ -67,18 +96,13 @@ public enum Telemetry {
     /// ran with a real ID while the user was opted out.
     public static func setOptedOut(_ optedOut: Bool) {
         UserDefaults.standard.set(optedOut, forKey: optOutDefaultsKey)
-        if let config = state.withLock({ $0.config }) {
-            applyOptOut(optedOut, to: config)
+        if state.withLock({ $0.sdkInitialized }) {
+            // Covers the SDK's own session signals too, and drops what is queued.
+            // Reads the choice when it runs, so the latest one wins.
+            onSDK { await TelemetryDeck.setAnalyticsDisabled(isOptedOut) }
         } else if !optedOut {
             initializeSDKIfNeeded(sendLaunchSignal: false)
         }
-    }
-
-    /// Mirror the opt-out onto a live SDK configuration. (Not
-    /// `TelemetryDeck.terminate()`: its singleton session tracker keeps
-    /// emitting and would then hit an un-initialized manager.)
-    static func applyOptOut(_ optedOut: Bool, to config: TelemetryDeck.Config) {
-        config.analyticsDisabled = optedOut
     }
 
     /// `true` when signals are actually being sent: the SDK is initialized with
@@ -102,13 +126,20 @@ public enum Telemetry {
     ///
     /// - Parameters:
     ///   - appID: TelemetryDeck app ID (dashboard → Create App → App ID).
+    ///   - namespace: the TelemetryDeck organization's namespace, required by the
+    ///     SDK since version 3. Default: the family's own.
     ///   - sendLaunchSignal: fire `Signal.appLaunched {daysSinceInstall}` right
     ///     after init. Default `true`.
     ///   - testMode: force TelemetryDeck test mode on/off. `nil` (default) turns
     ///     it on for bundle IDs ending in `.dev` / `.staging` (side-by-side
     ///     dogfood channels) and otherwise keeps the SDK default (test mode in
     ///     DEBUG builds only).
-    public static func start(appID: String, sendLaunchSignal: Bool = true, testMode: Bool? = nil) {
+    public static func start(
+        appID: String,
+        namespace: String = defaultNamespace,
+        sendLaunchSignal: Bool = true,
+        testMode: Bool? = nil
+    ) {
         recordInstallDateIfNeeded()
         guard idLooksReal(appID) else {
             AppLog.telemetry.info("TelemetryDeck app ID not set — analytics disabled")
@@ -117,6 +148,7 @@ public enum Telemetry {
         let accepted = state.withLock { s -> Bool in
             guard s.appID == nil else { return false }
             s.appID = appID
+            s.namespace = namespace
             s.testMode = resolveTestMode(testMode, bundleID: Bundle.main.bundleIdentifier)
             return true
         }
@@ -132,19 +164,42 @@ public enum Telemetry {
     }
 
     private static func initializeSDKIfNeeded(sendLaunchSignal: Bool) {
-        let pending = state.withLock { s -> (String, Bool?)? in
-            guard !s.sdkInitialized, let id = s.appID else { return nil }
+        let pending = state.withLock { s -> State? in
+            guard !s.sdkInitialized, s.appID != nil else { return nil }
             s.sdkInitialized = true
-            return (id, s.testMode)
+            return s
         }
-        guard let pending else { return }
-        let (appID, testMode) = pending
-        let config = TelemetryDeck.Config(appID: appID)
-        if let testMode { config.testMode = testMode }
-        state.withLock { $0.config = config }
-        TelemetryDeck.initialize(config: config)
+        guard let pending, let appID = pending.appID else { return }
+        onSDK { await startSDK(appID: appID, namespace: pending.namespace, testMode: pending.testMode) }
         if sendLaunchSignal {
             signal(Signal.appLaunched, ["daysSinceInstall": TelemetryBuckets.daysSinceInstall()])
+        }
+    }
+
+    private static func startSDK(appID: String, namespace: String, testMode: Bool?) async {
+        // `identify` usually follows `start` in the app's init. Wait for that to
+        // finish, as SDK 2 did, or the launch signals would be sent for the
+        // device and a signed-in person would count as two users.
+        let userID = await MainActor.run { state.withLock { $0.userID } }
+        let processors = TelemetryDeck.defaultProcessors(testMode: testMode)
+        if let userID {
+            // Not `defaultUser:`, which would come back after `reset()`.
+            for case let processor as any UserIdentifierManaging in processors {
+                await processor.setUserIdentifier(userID)
+            }
+        }
+        await TelemetryDeck.setAnalyticsDisabled(isOptedOut)
+        let parts = sdkParts.withLock { $0 }
+        do {
+            try await TelemetryDeck.initialize(
+                configuration: TelemetryDeck.Config(appID: appID, namespace: namespace),
+                processors: processors,
+                cache: parts?.cache,
+                transmitter: parts?.transmitter,
+                storage: parts?.storage
+            )
+        } catch {
+            AppLog.telemetry.error("TelemetryDeck did not start: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -173,7 +228,10 @@ public enum Telemetry {
     public static func signal(_ name: String, _ parameters: [String: String] = [:]) {
         if let sink = signalSink.withLock({ $0 }) { sink(name, parameters) }
         guard isEnabled else { return }
-        TelemetryDeck.signal(name, parameters: parameters)
+        onSDK {
+            guard !isOptedOut else { return }
+            await TelemetryDeck.event(name, parameters: EventParameters(parameters))
+        }
     }
 
     /// Bind subsequent signals to a user (pass the Supabase user UUID). Call on
@@ -182,19 +240,29 @@ public enum Telemetry {
     /// analytics data as linked to the user's identity.
     public static func identify(_ userID: String) {
         guard isEnabled else { return }
-        TelemetryDeck.updateDefaultUserID(to: userID)
+        state.withLock { $0.userID = userID }
+        onSDK { await TelemetryDeck.setUserIdentifier(userID) }
     }
 
     /// Clear the bound user. Call on sign-out.
     public static func reset() {
-        guard state.withLock({ $0.sdkInitialized }) else { return }
-        TelemetryDeck.updateDefaultUserID(to: nil)
+        let initialized = state.withLock { s -> Bool in
+            s.userID = nil
+            return s.sdkInitialized
+        }
+        guard initialized else { return }
+        onSDK { await TelemetryDeck.setUserIdentifier(nil) }
     }
 
     // MARK: - Testing
 
     /// Test hook: the app ID remembered by `start`, if any.
     static var configuredAppID: String? { state.withLock { $0.appID } }
+
+    /// Test hook: wait until every call made so far has reached the SDK.
+    static func finishSDKCalls() async {
+        await sdkCalls.withLock { $0 }?.value
+    }
 
     /// Test hook: forget `start` state. Does not un-initialize the SDK.
     static func resetStateForTesting() {
